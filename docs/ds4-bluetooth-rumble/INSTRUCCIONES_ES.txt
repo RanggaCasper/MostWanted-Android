@@ -1,0 +1,541 @@
+=====================================================================
+ DS4 VIBE - Vibracion de mando PS4 / DualShock 4 desde Android
+ Instrucciones, notas tecnicas y codigo fuente (para futuros proyectos)
+=====================================================================
+Fecha: 20/12/2026
+Archivos que quedan en Descargas:
+  - DS4Vibe.apk               -> app lista para instalar (16.866 bytes)
+  - DS4Vibe_instrucciones.txt -> este archivo
+
+Paquete: com.ds4vibe        Nombre visible: DS4 Vibe
+Version minima: Android 6.0 (API 23); compilada con API 35, targetSdk 27
+Arquitectura nativa: arm64-v8a (practicamente todos los telefonos actuales)
+Firma: Android Debug (debug.keystore)
+SHA-256 del APK: 1A8BFF921831646BF2C5053435838C2C277C710D9F4FB0B8E332B3329C934C07
+
+---------------------------------------------------------------------
+1. QUE HACE
+---------------------------------------------------------------------
+La app, al abrirse, manda a un mando PS4 conectado al celular por
+Bluetooth una secuencia de vibracion (motores derecho e izquierdo) y
+cambia el color del LED. No tiene botones ni icono propio: al abrirla
+muestra un texto de estado y ejecuta automaticamente esta secuencia:
+
+  - Ambos motores al maximo (255/255) durante 1,0 s
+  - Pausa 0,25 s
+  - Motor derecho/rapido al maximo (255/0) durante 0,5 s
+  - Pausa 0,25 s
+  - Motor izquierdo/lento al maximo (0/255) durante 0,5 s
+  - Pausa 0,25 s
+  - Ambos motores al maximo (255/255) durante 0,8 s
+  - Pausa 0,4 s
+  LED RGB en azul (0, 0, 255) en todos los reportes.
+
+Es el APK que se probo en el celular y hizo vibrar el mando.
+
+---------------------------------------------------------------------
+2. COMO SE USA EN EL CELULAR
+---------------------------------------------------------------------
+1) Empareja el mando PS4 al celular por Bluetooth desde
+   Ajustes > Bluetooth (modo emparejamiento del mando: PS + Share
+   hasta que la luz parpadee). Debe quedar vinculado en el sistema
+   Android como dispositivo de entrada ("Wireless Controller").
+2) Copia DS4Vibe.apk al celular e instalalo (permitir "Instalar apps
+   desconocidas" en el explorador/WhatsApp/etc. si lo pide).
+3) Abre la app "DS4 Vibe". En Android 12 o superior pedira el permiso
+   BLUETOOTH_CONNECT ("Cercano/Dispositivos cercanos"): aceptalo.
+4) La app envia sola la secuencia. En pantalla veras lineas como
+      Fase 255/255 -> True
+      Enviados ok=NN fallos=0
+   "True" significa que Android acepto el envio del reporte al mando.
+5) Si no vibra, revisa la seccion 6 (solucion de problemas).
+
+Importante:
+- El mando debe estar conectado por BLUETOOTH AL CELULAR, no por USB
+  al PC. (Por USB el que manda la vibracion es el PC: Steam u otro.)
+- La app usa siempre la MAC 85:54:32:34:42:AA (la de este mando; su
+  serial USB era 8554323442aa). Para otro mando hay que cambiar
+  TARGET_MAC y recompilar.
+
+---------------------------------------------------------------------
+3. COMO HACE VIBRAR AL MANDO (resumen tecnico)
+---------------------------------------------------------------------
+a) Acceso al perfil HID Host de Android
+   Android trae de fabrica el perfil Bluetooth "HID Host" (el telefono
+   actua como host del mando, igual que un PC con Bluetooth). Se obtiene
+   con:
+     BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+     BluetoothAdapter adapter = bm.getAdapter();
+     adapter.getProfileProxy(context, listener, 4 /* BluetoothProfile.HID_HOST */);
+   El ServiceListener recibe el proxy (objeto BluetoothHidHost).
+
+b) Envio del reporte HID
+   El proxy tiene el metodo oculto:
+     boolean sendData(android.bluetooth.BluetoothDevice device, String data)
+   - device: el mando (obtenido con adapter.getRemoteDevice(MAC)).
+   - data: el reporte HID de salida en hexadecimal, en MAYUSCULAS y sin
+     espacios ni "0x" (en este caso 78 bytes = 156 caracteres hex).
+   La app lo llama primero por reflexion
+     proxy.getClass().getMethod("sendData", BluetoothDevice.class, String.class)
+   y si la reflexion falla o el metodo no aparece, llama al mismo
+   sendData desde codigo nativo con JNI (libds4send.so -> GetMethodID +
+   CallBooleanMethod). Por eso el APK lleva una libreria .so propia.
+   * sendData es una API oculta de Android (HID Host). En algunas ROMs
+     o versiones puede estar restringida; en este celular funciono.
+
+c) El reporte Bluetooth 0x11 (78 bytes)
+   Byte   Valor  Significado
+   ----   -----  -----------------------------------------------------
+   0      0x11   ID de reporte de salida DS4 por Bluetooth
+   1      0xC0   byte fijo (cabecera)
+   2      0x00   reservado
+   3      0x07   flags: habilita rumble y LED/lightbar
+   4      0x04   flags extra (LED/lightbar)
+   5      0x00   reservado
+   6      x      motor pequeno / rapido (derecho), 0..255
+   7      x      motor grande / lento (izquierdo), 0..255
+   8..10  R,G,B  color del LED (la app usa 0,0,255 = azul)
+   11..73 0x00   ceros de relleno
+   74..77 CRC    CRC-32 en little-endian
+
+   CRC-32 (IEEE): se calcula sobre 75 bytes = [0xA2] + reporte[0..73]
+   y el resultado de 32 bits se coloca en los bytes 74,75,76,77
+   (menor a mayor). Ejemplo con la clase java.util.zip.CRC32:
+     byte[] crcBuf = new byte[75];
+     crcBuf[0] = (byte) 0xA2;
+     System.arraycopy(rep, 0, crcBuf, 1, 74);
+     CRC32 crc = new CRC32(); crc.update(crcBuf, 0, 75);
+     long v = crc.getValue();
+     rep[74]=(byte)v; rep[75]=(byte)(v>>8); rep[76]=(byte)(v>>16); rep[77]=(byte)(v>>24);
+   El mando (real y este clon) ignora los reportes 0x11 sin CRC valido.
+   El prefijo 0xA2 es la "semilla" que espera el firmware DS4.
+
+d) Refresco periodico
+   Mientras dura cada fase se reenvia el MISMO reporte cada 60 ms
+   (Thread.sleep(60)). El mando deja de vibrar si no se refresca; en
+   tus propias apps manten el envio periodico mientras quieras vibracion.
+
+e) Permisos y subprocesos
+   - La secuencia corre en un Thread aparte (no bloquea la interfaz).
+   - Android 12+ (API 31): permiso en tiempo de ejecucion
+     Manifest.permission.BLUETOOTH_CONNECT (requestPermissions).
+   - Manifest incluye VIBRATE, BLUETOOTH, BLUETOOTH_ADMIN y BLUETOOTH_CONNECT.
+   - La app no usa INTERNET ni almacenamiento.
+
+---------------------------------------------------------------------
+4. DIFERENCIAS USB (PC) vs BLUETOOTH (Android)
+---------------------------------------------------------------------
+USB (lo que hizo vibrar el mando en el PC / Steam):
+  - Reporte HID de salida 0x05, 32 bytes, SIN CRC.
+  - Byte 0 = 0x05 (report ID), byte 1 = 0xFF (formato DS4Windows) o
+    0x07 (formato Steam/SDL); bytes 2 y 3 = 0.
+  - Byte 4 = motor derecho/pequeno (0..255)
+  - Byte 5 = motor izquierdo/grande (0..255)
+  - Bytes 6,7,8 = LED R,G,B; resto 0.
+  - En Windows se envia con HidD_SetOutputReport o WriteFile a la
+    interfaz HID del mando (buffer de 32 bytes incluyendo report ID).
+    Se probo con pulsos de 255/255: vibro con 0xFF y con 0x07.
+Bluetooth (Android / el celular):
+  - Reporte 0x11, 78 bytes, CON CRC-32 (semilla 0xA2).
+  - Motores en bytes 6 (rapido/derecho) y 7 (lento/izquierdo),
+    LED en 8..10.
+  - Se envia como texto hex mediante BluetoothHidHost.sendData().
+
+Resumen de motores:
+  - Motor pequeno/rapido = debil (el que da el "zumbido" agudo)
+  - Motor grande/lento  = fuerte (el que da el golpe)
+
+---------------------------------------------------------------------
+5. RECOMPILAR / MODIFICAR
+---------------------------------------------------------------------
+Fuente original (carpeta temporal del proyecto):
+  C:\Users\Admin\AppData\Local\Temp\opencode\ds4vibe\
+    AndroidManifest.xml
+    src\com\ds4vibe\MainActivity.java
+    jni\ds4send.cpp
+    build.ps1
+    app.apk  (este mismo APK)
+
+Herramientas usadas (rutas de este PC):
+  - JDK:           C:\dev\toolchain\jdk\bin
+  - Android SDK:   %LOCALAPPDATA%\Android\Sdk\build-tools\35.0.0
+                   %LOCALAPPDATA%\Android\Sdk\platforms\android-35\android.jar
+  - NDK:           C:\dev\toolchain\android-sdk\ndk\27.2.12479018
+                   (aarch64-linux-android35-clang++.cmd)
+  - Keystore debug: %USERPROFILE%\.android\debug.keystore
+                    alias androiddebugkey, pass android (key y store)
+
+Compilar (PowerShell):
+  powershell -ExecutionPolicy Bypass -File "C:\Users\Admin\AppData\Local\Temp\opencode\ds4vibe\build.ps1"
+  Salida: ...\ds4vibe\app.apk
+
+Pasos que hace build.ps1:
+  1) clang++ compila jni\ds4send.cpp -> lib\arm64-v8a\libds4send.so
+  2) aapt2 link genera base.apk (recursos + AndroidManifest)
+  3) javac compila MainActivity.java
+  4) d8 convierte los .class a classes.dex
+  5) jar mete classes.dex y lib/arm64-v8a/libds4send.so en el APK
+  6) zipalign y apksigner firman con el debug.keystore
+
+Cambios tipicos para reutilizarlo:
+  - Otro mando: cambiar TARGET_MAC en MainActivity.java
+    (la MAC aparece en Ajustes > Bluetooth del celular).
+  - Otra secuencia: editar el arreglo "phases" {motorRapido, motorLento, ms}.
+  - Otro color de LED: buildReport(0x07, 0x04, R, G, B).
+  - Vibracion continua: enviar siempre 255/255 cada ~60 ms y luego 0/0.
+  - Para una app propia: copiar MainActivity.java + jni/ds4send.cpp +
+    el AndroidManifest, o adaptar la idea (getProfileProxy(HID_HOST) +
+    sendData + reporte 0x11 con CRC).
+
+---------------------------------------------------------------------
+6. SOLUCION DE PROBLEMAS
+---------------------------------------------------------------------
+- No vibra:
+   * Verifica que el mando este conectado por Bluetooth al celular y
+     emparejado en Ajustes > Bluetooth (no por USB al PC).
+   * Acepta el permiso BLUETOOTH_CONNECT (Android 12+).
+   * Revisa en pantalla "Fase ... -> True/False" y "Enviados ok= fallos=".
+     - "Timeout esperando proxy HID_HOST": el telefono no entrego el
+       perfil HID Host (Bluetooth apagado o ROM sin soporte).
+     - "sendData lanzo: ..." o SecurityException: permiso denegado o
+       API oculta bloqueada por la ROM. La app intenta reflexion y si
+       falla usa JNI; si ambas fallan no hay otra via sin root.
+   * Algunos mandos clon necesitan que la app se abra con el mando ya
+     conectado (no a mitad de conexion).
+- Se corta pronto: el reporte debe reenviarse cada ~60 ms (ya lo hace).
+- La app no pide permiso en Android < 12: es normal, el permiso
+  BLUETOOTH_CONNECT solo existe desde Android 12.
+- El mando se desconecta: bateria baja, distancia o ahorro de bateria
+  del telefono; en Ajustes > Apps > DS4 Vibe se puede desactivar la
+  restriccion de bateria.
+
+---------------------------------------------------------------------
+7. ALCANCE Y SEGURIDAD
+---------------------------------------------------------------------
+- APK de prueba firmado en debug, sin icono ni firma de release.
+- Solo arm64-v8a. No usa INTERNET, ubicacion ni almacenamiento.
+- Es una app de diagnostico/prueba: al abrirla envia la secuencia una vez.
+- El permiso BLUETOOTH_CONNECT permite hablar con los dispositivos
+  Bluetooth ya vinculados; se pide porque el proxy HID lo exige.
+- Para distribuir en otro telefono hay que firmar con una clave propia
+  (o instalar aceptando "origenes desconocidos") y, si es otro mando,
+  recompilar con su MAC.
+
+---------------------------------------------------------------------
+8. CODIGO FUENTE COMPLETO
+---------------------------------------------------------------------
+
+8.1 AndroidManifest.xml
+------------------------
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.ds4vibe">
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="27" />
+
+    <application
+        android:label="DS4 Vibe"
+        android:allowBackup="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+8.2 src\com\ds4vibe\MainActivity.java
+------------------------
+package com.ds4vibe;
+
+import android.Manifest;
+import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+import android.util.Log;
+import android.view.Gravity;
+import android.widget.TextView;
+
+import java.lang.reflect.Method;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.zip.CRC32;
+
+public class MainActivity extends Activity {
+    private static final String TAG = "DS4Vibe";
+    static { System.loadLibrary("ds4send"); }
+    private static native boolean nativeSendData(Object proxy, BluetoothDevice device, String report);
+    private static final String TARGET_MAC = "85:54:32:34:42:AA";
+
+    private TextView status;
+    private static final CountDownLatch proxyLatch = new CountDownLatch(1);
+    private static volatile Object hidProxy;
+
+    private void ui(final String msg) {
+        Log.i(TAG, msg);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (status != null) status.setText(status.getText() + "\n" + msg);
+            }
+        });
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        status = new TextView(this);
+        status.setGravity(Gravity.START);
+        status.setTextSize(12f);
+        status.setPadding(24, 24, 24, 24);
+        setContentView(status);
+        ui("DS4Vibe iniciado");
+
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            ui("Solicitando permiso BLUETOOTH_CONNECT...");
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 1);
+            return;
+        }
+        startVibe();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == 1) {
+            boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            ui("Permiso BLUETOOTH_CONNECT concedido=" + ok);
+            if (ok) startVibe();
+        }
+    }
+
+    private void startVibe() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+                    BluetoothAdapter adapter = bm.getAdapter();
+                    if (adapter == null) { ui("BluetoothAdapter null"); return; }
+                    ui("Adaptador listo, estado=" + adapter.getState());
+
+                    String mac = TARGET_MAC;
+                    Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+                    if (bonded != null) {
+                        for (BluetoothDevice bd : bonded) {
+                            ui("Vinculado: " + bd.getAddress() + " nombre=" + bd.getName());
+                            if (TARGET_MAC.equalsIgnoreCase(bd.getAddress())) mac = bd.getAddress();
+                        }
+                    }
+                    final BluetoothDevice dev = adapter.getRemoteDevice(mac);
+                    ui("Usando dispositivo " + dev.getAddress());
+
+                    adapter.getProfileProxy(getApplicationContext(), new BluetoothProfile.ServiceListener() {
+                        @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                            Log.i(TAG, "onServiceConnected profile=" + profile + " proxy=" + proxy);
+                            hidProxy = proxy;
+                            proxyLatch.countDown();
+                        }
+                        @Override public void onServiceDisconnected(int profile) {
+                            Log.i(TAG, "onServiceDisconnected profile=" + profile);
+                            hidProxy = null;
+                        }
+                    }, 4 /* HID_HOST */);
+
+                    if (!proxyLatch.await(8, TimeUnit.SECONDS)) {
+                        ui("Timeout esperando proxy HID_HOST");
+                        return;
+                    }
+                    Object proxy = hidProxy;
+                    ui("Proxy HID_HOST obtenido: " + proxy);
+
+                    Method sendData = null;
+                    try {
+                        sendData = proxy.getClass().getMethod("sendData", BluetoothDevice.class, String.class);
+                        sendData.setAccessible(true);
+                        ui("Metodo sendData encontrado (reflexion)");
+                    } catch (Throwable t) {
+                        ui("Reflexion no disponible: " + t + "; se usara JNI");
+                    }
+
+                    byte[] base = buildReport(0x07, 0x04, 0, 0, 255);
+                    int[][] phases = {
+                            {255, 255, 1000},
+                            {0, 0, 250},
+                            {255, 0, 500},
+                            {0, 0, 250},
+                            {0, 255, 500},
+                            {0, 0, 250},
+                            {255, 255, 800},
+                            {0, 0, 400},
+                    };
+                    int ok = 0, fail = 0;
+                    for (int[] ph : phases) {
+                        byte[] rep = withMotors(base, ph[0], ph[1]);
+                        String hex = hex(rep);
+                        int elapsed = 0;
+                        boolean last = false;
+                        while (elapsed < ph[2]) {
+                            try {
+                                if (sendData != null) {
+                                    Object res = sendData.invoke(proxy, dev, hex);
+                                    last = Boolean.TRUE.equals(res);
+                                } else {
+                                    last = nativeSendData(proxy, dev, hex);
+                                }
+                            } catch (Throwable t) {
+                                ui("sendData lanzo: " + t + (t.getCause() != null ? " causa=" + t.getCause() : ""));
+                                last = false;
+                            }
+                            if (last) ok++; else fail++;
+                            Thread.sleep(60);
+                            elapsed += 60;
+                        }
+                        ui("Fase " + ph[0] + "/" + ph[1] + " -> " + last);
+                    }
+                    ui("Enviados ok=" + ok + " fallos=" + fail);
+                } catch (Throwable t) {
+                    ui("ERROR: " + t);
+                    Log.e(TAG, "FATAL", t);
+                }
+            }
+        }, "vibe").start();
+    }
+
+    static byte[] buildReport(int flag0, int flag1, int r, int g, int b) {
+        byte[] report = new byte[78];
+        report[0] = 0x11;
+        report[1] = (byte) 0xC0;
+        report[3] = (byte) flag0;
+        report[4] = (byte) flag1;
+        report[8] = (byte) r;
+        report[9] = (byte) g;
+        report[10] = (byte) b;
+        return report;
+    }
+
+    static byte[] withMotors(byte[] base, int fast, int slow) {
+        byte[] rep = base.clone();
+        rep[6] = (byte) fast;
+        rep[7] = (byte) slow;
+        byte[] crcBuf = new byte[75];
+        crcBuf[0] = (byte) 0xA2;
+        System.arraycopy(rep, 0, crcBuf, 1, 74);
+        CRC32 crc = new CRC32();
+        crc.update(crcBuf, 0, 75);
+        long v = crc.getValue();
+        rep[74] = (byte) (v & 0xFF);
+        rep[75] = (byte) ((v >> 8) & 0xFF);
+        rep[76] = (byte) ((v >> 16) & 0xFF);
+        rep[77] = (byte) ((v >> 24) & 0xFF);
+        return rep;
+    }
+
+    static String hex(byte[] d) {
+        StringBuilder sb = new StringBuilder(d.length * 2);
+        for (byte x : d) sb.append(String.format("%02X", x & 0xFF));
+        return sb.toString();
+    }
+}
+
+8.3 jni\ds4send.cpp
+------------------------
+#include <jni.h>
+#include <android/log.h>
+
+#define LOG_TAG "DS4VibeNative"
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_ds4vibe_MainActivity_nativeSendData(JNIEnv* env, jclass clazz, jobject proxy,
+                                             jobject device, jstring report) {
+    (void)clazz;
+    if (proxy == nullptr || device == nullptr || report == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "null argument");
+        return JNI_FALSE;
+    }
+    jclass cls = env->GetObjectClass(proxy);
+    if (cls == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "GetObjectClass failed");
+        return JNI_FALSE;
+    }
+    jmethodID mid = env->GetMethodID(cls, "sendData",
+            "(Landroid/bluetooth/BluetoothDevice;Ljava/lang/String;)Z");
+    if (mid == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "GetMethodID sendData failed");
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(cls);
+        return JNI_FALSE;
+    }
+    jboolean res = env->CallBooleanMethod(proxy, mid, device, report);
+    if (env->ExceptionCheck()) {
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "sendData threw");
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        res = JNI_FALSE;
+    }
+    env->DeleteLocalRef(cls);
+    return res;
+}
+
+8.4 build.ps1
+------------------------
+$ErrorActionPreference = 'Stop'
+$env:JAVA_HOME = 'C:\dev\toolchain\jdk'
+$env:Path = "C:\dev\toolchain\jdk\bin;$env:Path"
+$root = 'C:\Users\Admin\AppData\Local\Temp\opencode\ds4vibe'
+$bt = "$env:LOCALAPPDATA\Android\Sdk\build-tools\35.0.0"
+$androidJar = "$env:LOCALAPPDATA\Android\Sdk\platforms\android-35\android.jar"
+$jdk = 'C:\dev\toolchain\jdk\bin'
+$ndkBin = 'C:\dev\toolchain\android-sdk\ndk\27.2.12479018\toolchains\llvm\prebuilt\windows-x86_64\bin'
+$clang = "$ndkBin\aarch64-linux-android35-clang++.cmd"
+Remove-Item "$root\classes", "$root\dex", "$root\gen" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item "$root\base.apk", "$root\app-unaligned.apk", "$root\app-aligned.apk", "$root\app.apk" -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$root\classes", "$root\dex" | Out-Null
+
+# Native library (paths inside the APK must be lib/<abi>/lib*.so)
+New-Item -ItemType Directory -Force "$root\lib\arm64-v8a" | Out-Null
+$soFile = "$root\lib\arm64-v8a\libds4send.so"
+& $clang -shared -fPIC -O2 -Wall -static-libstdc++ "-Wl,-z,max-page-size=16384" -o "$soFile" "$root\jni\ds4send.cpp" -llog
+if ($LASTEXITCODE -ne 0) { throw "clang fallo: $LASTEXITCODE" }
+& "$ndkBin\llvm-readelf.exe" -d $soFile 2>$null | Select-String -Pattern 'NEEDED' | ForEach-Object { $_.Line.Trim() }
+
+& "$bt\aapt2.exe" link -o "$root\base.apk" -I $androidJar --manifest "$root\AndroidManifest.xml" --java "$root\gen" --auto-add-overlay
+if ($LASTEXITCODE -ne 0) { throw "aapt2 link fallo: $LASTEXITCODE" }
+$javaFiles = Get-ChildItem "$root\src" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
+& "$jdk\javac.exe" -source 8 -target 8 -bootclasspath $androidJar -classpath $androidJar -d "$root\classes" $javaFiles
+if ($LASTEXITCODE -ne 0) { throw "javac fallo: $LASTEXITCODE" }
+$classes = Get-ChildItem "$root\classes" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
+& "$bt\d8.bat" --lib $androidJar --min-api 31 --output "$root\dex" @classes
+if ($LASTEXITCODE -ne 0) { throw "d8 fallo: $LASTEXITCODE" }
+Copy-Item "$root\base.apk" "$root\app-unaligned.apk" -Force
+Push-Location "$root\dex"
+& "$jdk\jar.exe" -uf "$root\app-unaligned.apk" classes.dex
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "jar fallo: $LASTEXITCODE" }
+Pop-Location
+Push-Location "$root"
+& "$jdk\jar.exe" -uf "$root\app-unaligned.apk" lib\arm64-v8a\libds4send.so
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "jar lib fallo: $LASTEXITCODE" }
+Pop-Location
+& "$bt\zipalign.exe" -f 4 "$root\app-unaligned.apk" "$root\app-aligned.apk"
+if ($LASTEXITCODE -ne 0) { throw "zipalign fallo: $LASTEXITCODE" }
+& "$bt\apksigner.bat" sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out "$root\app.apk" "$root\app-aligned.apk"
+if ($LASTEXITCODE -ne 0) { throw "apksigner fallo: $LASTEXITCODE" }
+Write-Output "APK OK: $root\app.apk"
+
+=====================================================================
+ FIN
+=====================================================================
