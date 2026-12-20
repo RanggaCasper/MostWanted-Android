@@ -47,6 +47,7 @@ A full Xbox controller on the screen:
 
 ### Other Input
 - **Controller**: any controller SDL3 supports, with rumble. The touch controls hide while a controller is in use.
+- **DualShock 4 over Bluetooth**: notes and a standalone test app for DS4 rumble on Android are in [docs/ds4-bluetooth-rumble](docs/ds4-bluetooth-rumble/README.md).
 - **Keyboard**, with every controller button and both sticks rebindable.
 
 ### General
