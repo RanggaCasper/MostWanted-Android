@@ -32,9 +32,11 @@ constexpr uint32_t kVideoFlags = 0x48099C, kWideWidth = 0x427C00;
 // 640x480 layout drawn 0.9 across and 0.93 down for a TV's overscan: the front end, its movies and loading screens
 // had a black border on a screen that shows the whole frame. 640 and 480 draw the layout over the whole frame, as
 // the PC's did; fe_mouse.cpp reads them back for its hit tests
+bool MoviePlaying();
 constexpr uint32_t kSafeWidth = 0x3D3534, kSafeHeight = 0x3D3530;
 void FullFrameFrontEnd() {
-    constexpr float kWidth = 640.0f, kHeight = 480.0f;
+    const float zoom = MoviePlaying() ? (4.0f / 3.0f) : 1.0f;
+    const float kWidth = 640.0f, kHeight = 480.0f * zoom;
     uint32_t w, h;
     std::memcpy(&w, &kWidth, 4);
     std::memcpy(&h, &kHeight, 4);
