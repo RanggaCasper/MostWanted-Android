@@ -651,6 +651,7 @@ final class CarConverter {
     }
 
     private static List<byte[]> readModSolids(byte[] mg) throws Failure {
+        if (isJdlz(mg, 0)) mg = jdlzDecode(mg);
         int[] c = first(mg, 0x134004);
         if (c == null) throw new Failure(Failure.Reason.UNSUPPORTED, "GEOMETRY.BIN has no solid table");
         List<byte[]> out = new ArrayList<>();
@@ -2686,6 +2687,10 @@ final class CarConverter {
         pack.textures = buildTextures(tex, disc.load("CARS\\GALLARDO\\TEXTURES.BIN"), car);
 
         pack.manufacturer = "LAMBORGHINI";
+        // Experimental fallback for common add-ons without CarTypeInfo.
+        if (car.contains("MUSTANG") || car.contains("SHELBY") || car.contains("GT500")) pack.manufacturer = "FORD";
+        else if (car.contains("SKYLINE") || car.contains("GTR34")) pack.manufacturer = "NISSAN";
+        else if (car.contains("IMPREZA") || car.contains("SUBARU") || car.equals("S203") || car.equals("S204")) pack.manufacturer = "SUBARU";
         String ci = findFile(mod, "cartypeinfo[^/]*\\.bin");
         if (ci != null) {
             byte[] raw = mod.get(ci);
